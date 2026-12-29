@@ -38,12 +38,16 @@ def register():
         hashed_pwd = bcrypt.hashpw(password, bcrypt.gensalt())
         conn = get_db_conn()
         try:
-            conn.execute("INSERT INTO user (username, password) VALUES (?, ?)", (username, hashed_pwd))
+            conn.execute("INSERT INTO user (username, password, create_time) VALUES (?, ?, datetime('now', 'localtime'))", (username, hashed_pwd))
             conn.commit()
             flash("注册成功，请登录")
             return redirect(url_for("login"))
-        except sqlite3.IntegrityError:
-            flash("用户名已存在")
+        except sqlite3.IntegrityError as exc:
+            if str(exc) == "UNIQUE constraint failed: user.username":
+                flash("用户名已存在")
+            else:
+                app.logger.exception("用户注册时发生数据库约束错误")
+                flash("注册失败，请稍后重试")
         finally:
             conn.close()
     return render_template("register.html")
@@ -57,7 +61,11 @@ def login():
         conn = get_db_conn()
         user = conn.execute("SELECT * FROM user WHERE username=?", (username,)).fetchone()
         conn.close()
-        if user and bcrypt.checkpw(password, user["password"]):
+        # 兼容 db.py 初始化的文本哈希与旧版注册保存的字节哈希
+        stored_password = user["password"] if user else None
+        if isinstance(stored_password, str):
+            stored_password = stored_password.encode("utf-8")
+        if user and bcrypt.checkpw(password, stored_password):
             session["user_id"] = user["id"]
             session["username"] = user["username"]
             flash("登录成功")
@@ -85,7 +93,7 @@ def new_article():
         content = request.form["content"]
         user_id = session["user_id"]
         conn = get_db_conn()
-        conn.execute("INSERT INTO article(title,content,user_id) VALUES (?,?,?)",(title,content,user_id))
+        conn.execute("INSERT INTO article(title,content,user_id,create_time) VALUES (?,?,?,datetime('now', 'localtime'))",(title,content,user_id))
         conn.commit()
         conn.close()
         flash("文章发布成功")
@@ -103,7 +111,7 @@ def article_detail(article_id):
             return redirect(url_for("login"))
         comment_content = request.form["content"]
         user_id = session["user_id"]
-        conn.execute("INSERT INTO comment(article_id,user_id,content) VALUES (?,?,?)",(article_id,user_id,comment_content))
+        conn.execute("INSERT INTO comment(article_id,user_id,content,create_time) VALUES (?,?,?,datetime('now', 'localtime'))",(article_id,user_id,comment_content))
         conn.commit()
     # 查询文章信息
     art = conn.execute("SELECT a.*,u.username FROM article a JOIN user u ON a.user_id=u.id WHERE a.id=?",(article_id,)).fetchone()
