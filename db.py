@@ -20,7 +20,7 @@ def get_conn():
 
 # ==================== 初始化建表 ====================
 def init_db():
-    """创建三张表：user / article / comment"""
+    """创建业务表和登录限流表"""
     conn = get_conn()
     cur = conn.cursor()
 
@@ -58,6 +58,16 @@ def init_db():
             create_time TEXT NOT NULL,
             FOREIGN KEY (article_id) REFERENCES article(id) ON DELETE CASCADE,
             FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE
+        )
+    """)
+
+    # 登录限流：只保存来源地址、当前窗口起点和请求次数。
+    # CREATE IF NOT EXISTS 保留已有数据库的数据。
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS login_attempt (
+            client_address TEXT PRIMARY KEY,
+            window_start INTEGER NOT NULL,
+            attempts INTEGER NOT NULL
         )
     """)
 
@@ -235,28 +245,7 @@ def delete_comment(comment_id):
     conn.close()
 
 
-# ==================== 自测入口 ====================
+# ==================== 初始化入口 ====================
 if __name__ == "__main__":
-    # 运行此文件会自动建表
+    # 仅初始化表；不创建默认账号、不插入测试数据。
     init_db()
-
-    # 简单自测：注册 → 登录 → 发文章 → 评论
-    print("\n--- 自测 ---")
-    ok, msg = create_user("testuser", "123456")
-    print(f"注册: {msg}")
-
-    uid = verify_user("testuser", "123456")
-    print(f"登录验证: {'成功 uid=' + str(uid) if uid else '失败'}")
-
-    aid = create_article("第一篇博客", "这是正文内容", uid, category="随笔")
-    print(f"发布文章: id={aid}")
-
-    increment_view(aid)
-    create_comment(aid, uid, "写得不错！")
-
-    arts, total = get_articles_paged()
-    print(f"分页查询: 共{total}篇, 当前页{len(arts)}篇")
-    print("文章列表:", [a["title"] for a in arts])
-
-    comments = get_comments_by_article(aid)
-    print(f"评论: {[c['content'] for c in comments]}")

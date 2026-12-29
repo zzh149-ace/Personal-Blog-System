@@ -1,12 +1,19 @@
 """Regression tests for the SQLite write paths; never use the real database."""
 import os
 import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
 import tempfile
 import unittest
 
 import bcrypt
 from app import app
 from db import init_db, create_user
+
+
+SOURCE_DIR = Path(__file__).resolve().parent
 
 
 class BlogTest(unittest.TestCase):
@@ -20,6 +27,12 @@ class BlogTest(unittest.TestCase):
         app.config["TESTING"] = True
         self.client = app.test_client()
 
+    def post(self, path, data=None):
+        self.client.get("/login")
+        with self.client.session_transaction() as sess:
+            token = sess.get("csrf_token", "missing-before-p0")
+        return self.client.post(path, data={**(data or {}), "csrf_token": token})
+
     def row(self, sql, params=()):
         with sqlite3.connect("blog.db") as conn:
             return conn.execute(sql, params).fetchone()
@@ -32,12 +45,12 @@ class BlogTest(unittest.TestCase):
             ).lastrowid
 
     def sign_in(self, username="existing_user"):
-        return self.client.post("/login", data={
+        return self.post("/login", data={
             "username": username, "password": "test-password",
         })
 
     def test_register_then_login(self):
-        response = self.client.post("/register", data={
+        response = self.post("/register", data={
             "username": "new_user", "password": "test-password",
         })
         self.assertEqual(response.status_code, 302)
@@ -48,7 +61,7 @@ class BlogTest(unittest.TestCase):
 
     def test_duplicate_username_still_rejected(self):
         self.seed_user()
-        response = self.client.post("/register", data={
+        response = self.post("/register", data={
             "username": "existing_user", "password": "test-password",
         })
         self.assertIn("用户名已存在", response.get_data(as_text=True))
@@ -59,7 +72,7 @@ class BlogTest(unittest.TestCase):
             conn.execute("""CREATE TRIGGER test_constraint BEFORE INSERT ON user
                 BEGIN SELECT RAISE(ABORT, 'test constraint'); END""")
         with self.assertLogs(app.logger, level="ERROR"):
-            response = self.client.post("/register", data={
+            response = self.post("/register", data={
                 "username": "new_user", "password": "test-password",
             })
         self.assertIn("注册失败", response.get_data(as_text=True))
@@ -75,7 +88,7 @@ class BlogTest(unittest.TestCase):
     def test_publish_sets_creation_time(self):
         self.seed_user()
         self.assertEqual(self.sign_in().status_code, 302)
-        response = self.client.post("/article/new", data={"title": "test post", "content": "body"})
+        response = self.post("/article/new", data={"title": "test post", "content": "body"})
         self.assertEqual(response.status_code, 302)
         self.assertTrue(self.row("SELECT create_time FROM article WHERE title=?", ("test post",))[0])
 
@@ -87,10 +100,171 @@ class BlogTest(unittest.TestCase):
                 ("seed", "body", user_id)
             ).lastrowid
         self.assertEqual(self.sign_in().status_code, 302)
-        response = self.client.post(f"/article/{article_id}", data={"content": "test comment"})
+        response = self.post(f"/article/{article_id}", data={"content": "test comment"})
         self.assertEqual(response.status_code, 200)
         self.assertTrue(self.row("SELECT create_time FROM comment WHERE article_id=?", (article_id,))[0])
         self.assertIn("test comment", response.get_data(as_text=True))
+
+
+    def test_csrf_required_for_registration_and_login(self):
+        self.assertEqual(self.client.post("/register", data={"username": "new", "password": "long-password"}).status_code, 403)
+        self.assertEqual(self.client.post("/login", data={"username": "new", "password": "long-password", "csrf_token": "wrong"}).status_code, 403)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM user")[0], 0)
+        self.assertIn('name="csrf_token"', self.client.get("/register").get_data(as_text=True))
+
+    def test_csrf_protects_logged_in_actions_and_logout(self):
+        self.seed_user()
+        self.assertEqual(self.sign_in().status_code, 302)
+        self.assertEqual(self.client.post("/article/new", data={"title": "x", "content": "x"}).status_code, 403)
+        self.assertEqual(self.client.post("/article/1", data={"content": "x"}).status_code, 403)
+        self.assertEqual(self.client.post("/article/delete/1", data={}).status_code, 403)
+        self.assertEqual(self.client.get("/logout").status_code, 405)
+        self.assertEqual(self.client.post("/logout", data={"csrf_token": "invalid"}).status_code, 403)
+        self.assertIn('name="csrf_token"', self.client.get("/article/new").get_data(as_text=True))
+        self.assertEqual(self.post("/logout").status_code, 302)
+        with self.client.session_transaction() as sess:
+            self.assertNotIn("user_id", sess)
+
+    def test_login_rotates_csrf_token_and_sets_cookie_security(self):
+        self.seed_user()
+        self.client.get("/login")
+        with self.client.session_transaction() as sess:
+            old_token = sess.get("csrf_token")
+        response = self.sign_in()
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNotNone(old_token)
+        self.client.get("/")
+        with self.client.session_transaction() as sess:
+            self.assertNotEqual(old_token, sess.get("csrf_token"))
+        cookie = response.headers.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertNotEqual(app.secret_key, "blog_secret_key_2026")
+
+    def test_login_rate_limit(self):
+        self.seed_user()
+        for _ in range(10):
+            response = self.post("/login", {"username": "existing_user", "password": "wrong-password"})
+            self.assertEqual(response.status_code, 401)
+        blocked = self.sign_in()
+        self.assertEqual(blocked.status_code, 429)
+        self.assertGreater(int(blocked.headers["Retry-After"]), 0)
+        with self.client.session_transaction() as sess:
+            token = sess["csrf_token"]
+        response = self.client.post("/login", data={
+            "username": "existing_user", "password": "test-password", "csrf_token": token,
+        }, headers={"X-Forwarded-For": "192.0.2.20"})
+        self.assertEqual(response.status_code, 429)
+        with sqlite3.connect("blog.db") as conn:
+            conn.execute("UPDATE login_attempt SET window_start=?", (int(time.time()) - 301,))
+        self.assertEqual(self.sign_in().status_code, 302)
+
+    def test_login_missing_and_wrong_credentials_are_rejected(self):
+        self.seed_user()
+        for data in ({}, {"username":"existing_user", "password":"wrong"}, {"username":"unknown", "password":"wrong"}):
+            with self.subTest(data=data):
+                response = self.post("/login", data)
+                self.assertEqual(response.status_code, 401)
+                self.assertIn("账号或密码错误", response.get_data(as_text=True))
+                with self.client.session_transaction() as sess:
+                    self.assertNotIn("user_id", sess)
+
+    def test_registration_rejects_invalid_inputs(self):
+        invalid = ({}, {"username":"   ", "password":"long-password"},
+                   {"username":"a"*51, "password":"long-password"},
+                   {"username":"new_user", "password":"short"},
+                   {"username":"new_user", "password":"密码"*13})
+        for data in invalid:
+            with self.subTest(data=data):
+                self.assertEqual(self.post("/register", data).status_code, 400)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM user")[0], 0)
+
+    def test_article_and_comment_validation(self):
+        self.seed_user()
+        self.assertEqual(self.sign_in().status_code, 302)
+        for data in ({}, {"title":" ", "content":"hello"}, {"title":"x"*121, "content":"body"}, {"title":"ok","content":" "}):
+            with self.subTest(data=data):
+                self.assertEqual(self.post("/article/new", data).status_code, 400)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM article")[0], 0)
+        self.assertEqual(self.post("/article/new", {"title":"valid", "content":"body"}).status_code, 302)
+        article_id = self.row("SELECT id FROM article")[0]
+        self.assertEqual(self.client.get("/article/99999").status_code, 404)
+        self.assertEqual(self.post("/article/99999", {"content":"orphan"}).status_code, 404)
+        self.assertEqual(self.post(f"/article/{article_id}", {"content":" "}).status_code, 400)
+        self.assertEqual(self.post(f"/article/{article_id}", {"content":"x"*2001}).status_code, 400)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM comment")[0], 0)
+
+    def test_article_owner_only_and_comments_cascade(self):
+        self.seed_user()
+        self.sign_in()
+        self.post("/article/new", {"title":"post", "content":"body"})
+        article_id = self.row("SELECT id FROM article")[0]
+        self.post(f"/article/{article_id}", {"content":"comment"})
+        self.post("/logout")
+        create_user("other_user", "test-password")
+        self.sign_in("other_user")
+        self.assertEqual(self.post(f"/article/delete/{article_id}").status_code, 403)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM article")[0], 1)
+        self.post("/logout")
+        self.sign_in()
+        self.assertEqual(self.post(f"/article/delete/{article_id}").status_code, 302)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM article")[0], 0)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM comment")[0], 0)
+
+    def test_jinja_escapes_user_content(self):
+        self.seed_user()
+        self.sign_in()
+        self.post("/article/new", {"title":"post", "content":"<script>alert(1)</script>"})
+        article_id = self.row("SELECT id FROM article")[0]
+        html = self.client.get(f"/article/{article_id}").get_data(as_text=True)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertNotIn("<script>alert(1)</script>", html)
+
+    def test_invalid_page_numbers_are_clamped(self):
+        for page in ("0", "-2", "999999999999999999999999999999"):
+            with self.subTest(page=page):
+                response = self.client.get("/?page=" + page)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("第1页", response.get_data(as_text=True))
+
+
+    def test_old_database_init_keeps_accounts_and_articles(self):
+        uid = self.seed_user()
+        with sqlite3.connect("blog.db") as conn:
+            conn.execute("DROP TABLE login_attempt")
+            conn.execute(
+                "INSERT INTO article(title,content,user_id,create_time) VALUES (?,?,?,CURRENT_TIMESTAMP)",
+                ("existing", "keep me", uid),
+            )
+        init_db()
+        self.assertEqual(self.row("SELECT COUNT(*) FROM user")[0], 1)
+        self.assertEqual(self.row("SELECT content FROM article")[0], "keep me")
+        self.assertEqual(self.sign_in().status_code, 302)
+
+    def test_database_script_does_not_create_default_accounts(self):
+        script = SOURCE_DIR / "db.py"
+        subprocess.run([sys.executable, str(script)], check=True, capture_output=True)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM user")[0], 0)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM article")[0], 0)
+
+    def test_out_of_range_article_id(self):
+        self.seed_user()
+        self.sign_in()
+        for article_id in (0, 999999999999999999999999999999):
+            self.assertEqual(self.client.get(f"/article/{article_id}").status_code, 404)
+            self.assertEqual(self.post(f"/article/{article_id}", {"content":"x"}).status_code, 404)
+            self.assertEqual(self.post(f"/article/delete/{article_id}").status_code, 404)
+
+    def test_csrf_token_from_other_session_is_rejected(self):
+        self.client.get("/register")
+        with self.client.session_transaction() as sess:
+            token = sess["csrf_token"]
+        other = app.test_client()
+        other.get("/register")
+        response = other.post("/register", data={
+            "username": "x", "password": "long-password", "csrf_token": token,
+        })
+        self.assertEqual(response.status_code, 403)
 
 
 if __name__ == "__main__":

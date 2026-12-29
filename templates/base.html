@@ -14,7 +14,10 @@
                 {% if session.user_id %}
                     <span class="nav-link text-light">欢迎，{{ session.username }}</span>
                     <a class="nav-link" href="{{ url_for('new_article') }}">发布文章</a>
-                    <a class="nav-link" href="{{ url_for('logout') }}">退出登录</a>
+                    <form method="post" action="{{ url_for('logout') }}" class="d-inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="nav-link btn btn-link">退出登录</button>
+                    </form>
                 {% else %}
                     <a class="nav-link" href="{{ url_for('login') }}">登录</a>
                     <a class="nav-link" href="{{ url_for('register') }}">注册</a>

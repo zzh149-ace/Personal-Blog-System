@@ -1,141 +1,256 @@
-from flask import Flask, render_template, request, redirect, url_for, session, flash
-import bcrypt
+from contextlib import closing
+from datetime import timedelta
+import hmac
+import os
+import secrets
 import sqlite3
-from db import init_db
+import time
+
+import bcrypt
+from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
+from db import get_conn as get_db_conn, init_db
 
 app = Flask(__name__)
-# 密钥，用于session加密，可自行修改
-app.secret_key = "blog_secret_key_2026"
+# 本地默认使用随机密钥，重启后会话失效；部署时通过环境变量设置固定随机密钥。
+app.config.update(
+    SECRET_KEY=os.environ.get("BLOG_SECRET_KEY") or secrets.token_hex(32),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("BLOG_HTTPS") == "1",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    MAX_CONTENT_LENGTH=512 * 1024,
+)
 
-# 数据库连接工具函数
-def get_db_conn():
-    conn = sqlite3.connect("blog.db")
-    conn.row_factory = sqlite3.Row
-    return conn
+# 每个来源地址最多在 5 分钟内提交 10 次登录请求。
+LOGIN_LIMIT = 10
+LOGIN_WINDOW = 300
+# 对不存在的账号也执行 bcrypt 校验，避免轻易通过耗时判断账号是否存在。
+DUMMY_HASH = bcrypt.hashpw(secrets.token_bytes(32), bcrypt.gensalt())
+
+
+def csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    return session["csrf_token"]
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+
+@app.before_request
+def validate_csrf():
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        expected = session.get("csrf_token")
+        supplied = request.form.get("csrf_token", "")
+        if not isinstance(expected, str) or not hmac.compare_digest(
+            expected.encode("utf-8"), supplied.encode("utf-8")
+        ):
+            abort(403, description="表单验证失败，请刷新页面后重试。")
+
+
+@app.after_request
+def security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if "csrf_token" in session or "user_id" in session:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def consume_login_attempt(client_address):
+    """原子计数：返回 0 表示可以尝试登录，否则返回剩余等待秒数。"""
+    now = int(time.time())
+    with closing(get_db_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM login_attempt WHERE window_start <= ?", (now - LOGIN_WINDOW,))
+        row = conn.execute(
+            "SELECT window_start, attempts FROM login_attempt WHERE client_address=?",
+            (client_address,),
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO login_attempt(client_address, window_start, attempts) VALUES (?, ?, 1)",
+                (client_address, now),
+            )
+        elif row["attempts"] >= LOGIN_LIMIT:
+            return max(1, row["window_start"] + LOGIN_WINDOW - now)
+        else:
+            conn.execute(
+                "UPDATE login_attempt SET attempts=attempts+1 WHERE client_address=?",
+                (client_address,),
+            )
+    return 0
+
 
 # ========== 路由：首页 / 文章列表 ==========
-@app.route('/')
+@app.route("/")
 def index():
-    conn = get_db_conn()
-    # 分页，默认第1页，每页5篇
-    page = request.args.get("page", 1, type=int)
     page_size = 5
-    offset = (page - 1) * page_size
-    articles = conn.execute(
-        "SELECT a.*, u.username FROM article a JOIN user u ON a.user_id=u.id ORDER BY create_time DESC LIMIT ? OFFSET ?",
-        (page_size, offset)
-    ).fetchall()
-    total = conn.execute("SELECT COUNT(*) FROM article").fetchone()[0]
-    conn.close()
+    with closing(get_db_conn()) as conn:
+        total = conn.execute("SELECT COUNT(*) FROM article").fetchone()[0]
+        last_page = max(1, (total + page_size - 1) // page_size)
+        page = max(1, min(request.args.get("page", 1, type=int), last_page))
+        offset = (page - 1) * page_size
+        articles = conn.execute(
+            "SELECT a.*, u.username FROM article a JOIN user u ON a.user_id=u.id "
+            "ORDER BY a.create_time DESC, a.id DESC LIMIT ? OFFSET ?",
+            (page_size, offset),
+        ).fetchall()
     return render_template("index.html", articles=articles, page=page, total=total, page_size=page_size)
 
+
 # ========== 用户注册 ==========
-@app.route('/register', methods=["GET", "POST"])
+@app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
-        username = request.form["username"]
-        password = request.form["password"].encode("utf-8")
+        username = request.form.get("username", "").strip()
+        raw_password = request.form.get("password", "")
+        password = raw_password.encode("utf-8")
+        if not 1 <= len(username) <= 50 or not username.isprintable():
+            flash("用户名须为 1–50 个可见字符")
+            return render_template("register.html"), 400
+        if len(raw_password) < 8 or not raw_password.strip() or len(password) > 72:
+            flash("密码至少 8 个字符，且 UTF-8 编码不超过 72 字节")
+            return render_template("register.html"), 400
+
         hashed_pwd = bcrypt.hashpw(password, bcrypt.gensalt())
-        conn = get_db_conn()
         try:
-            conn.execute("INSERT INTO user (username, password, create_time) VALUES (?, ?, datetime('now', 'localtime'))", (username, hashed_pwd))
-            conn.commit()
+            with closing(get_db_conn()) as conn, conn:
+                conn.execute(
+                    "INSERT INTO user (username,password,create_time) VALUES (?,?,datetime('now','localtime'))",
+                    (username, hashed_pwd),
+                )
             flash("注册成功，请登录")
             return redirect(url_for("login"))
         except sqlite3.IntegrityError as exc:
             if str(exc) == "UNIQUE constraint failed: user.username":
                 flash("用户名已存在")
-            else:
-                app.logger.exception("用户注册时发生数据库约束错误")
-                flash("注册失败，请稍后重试")
-        finally:
-            conn.close()
+                return render_template("register.html"), 409
+            app.logger.exception("用户注册时发生数据库约束错误")
+            flash("注册失败，请稍后重试")
+            return render_template("register.html"), 500
     return render_template("register.html")
 
+
 # ========== 用户登录 ==========
-@app.route('/login', methods=["GET", "POST"])
+@app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        username = request.form["username"]
-        password = request.form["password"].encode("utf-8")
-        conn = get_db_conn()
-        user = conn.execute("SELECT * FROM user WHERE username=?", (username,)).fetchone()
-        conn.close()
-        # 兼容 db.py 初始化的文本哈希与旧版注册保存的字节哈希
-        stored_password = user["password"] if user else None
-        if isinstance(stored_password, str):
-            stored_password = stored_password.encode("utf-8")
-        if user and bcrypt.checkpw(password, stored_password):
-            session["user_id"] = user["id"]
-            session["username"] = user["username"]
-            flash("登录成功")
-            return redirect(url_for("index"))
-        else:
-            flash("账号或密码错误")
+        # 不信任客户端自行发送的 X-Forwarded-For。
+        retry_after = consume_login_attempt(request.remote_addr or "unknown")
+        if retry_after:
+            flash("登录尝试过于频繁，请稍后重试")
+            return render_template("login.html"), 429, {"Retry-After": str(retry_after)}
+
+        username = request.form.get("username", "")
+        password = request.form.get("password", "").encode("utf-8")
+        if username and 1 <= len(password) <= 72:
+            with closing(get_db_conn()) as conn:
+                user = conn.execute("SELECT * FROM user WHERE username=?", (username,)).fetchone()
+            # 兼容 db.py 保存的文本哈希，以及旧注册路由保存的字节哈希。
+            stored_password = user["password"] if user else DUMMY_HASH
+            if isinstance(stored_password, str):
+                stored_password = stored_password.encode("utf-8")
+            try:
+                valid = bcrypt.checkpw(password, stored_password)
+            except (ValueError, TypeError):
+                valid = False
+            if user and valid:
+                # 登录后清理匿名会话及旧的 CSRF token。
+                session.clear()
+                session.permanent = True
+                session["user_id"] = user["id"]
+                session["username"] = user["username"]
+                flash("登录成功")
+                return redirect(url_for("index"))
+        flash("账号或密码错误")
+        return render_template("login.html"), 401
     return render_template("login.html")
 
-# ========== 退出登录 ==========
-@app.route('/logout')
+
+@app.route("/logout", methods=["POST"])
 def logout():
     session.clear()
     flash("已退出登录")
     return redirect(url_for("index"))
 
+
 # ========== 发布文章 ==========
-@app.route('/article/new', methods=["GET", "POST"])
+@app.route("/article/new", methods=["GET", "POST"])
 def new_article():
-    # 校验是否登录
     if "user_id" not in session:
         flash("请先登录")
         return redirect(url_for("login"))
     if request.method == "POST":
-        title = request.form["title"]
-        content = request.form["content"]
-        user_id = session["user_id"]
-        conn = get_db_conn()
-        conn.execute("INSERT INTO article(title,content,user_id,create_time) VALUES (?,?,?,datetime('now', 'localtime'))",(title,content,user_id))
-        conn.commit()
-        conn.close()
+        title = request.form.get("title", "").strip()
+        content = request.form.get("content", "").strip()
+        if not 1 <= len(title) <= 120 or not 1 <= len(content) <= 20000:
+            flash("标题须为 1–120 字，正文须为 1–20000 字")
+            return render_template("new_article.html"), 400
+        with closing(get_db_conn()) as conn, conn:
+            conn.execute(
+                "INSERT INTO article(title,content,user_id,create_time) VALUES (?,?,?,datetime('now','localtime'))",
+                (title, content, session["user_id"]),
+            )
         flash("文章发布成功")
         return redirect(url_for("index"))
     return render_template("new_article.html")
 
+
 # ========== 文章详情 + 评论 ==========
-@app.route('/article/<int:article_id>', methods=["GET","POST"])
+@app.route("/article/<int:article_id>", methods=["GET", "POST"])
 def article_detail(article_id):
-    conn = get_db_conn()
-    if request.method == "POST":
-        # 提交评论
-        if "user_id" not in session:
-            flash("登录后才能评论")
-            return redirect(url_for("login"))
-        comment_content = request.form["content"]
-        user_id = session["user_id"]
-        conn.execute("INSERT INTO comment(article_id,user_id,content,create_time) VALUES (?,?,?,datetime('now', 'localtime'))",(article_id,user_id,comment_content))
-        conn.commit()
-    # 查询文章信息
-    art = conn.execute("SELECT a.*,u.username FROM article a JOIN user u ON a.user_id=u.id WHERE a.id=?",(article_id,)).fetchone()
-    # 查询评论
-    comments = conn.execute("SELECT c.*,u.username FROM comment c JOIN user u ON c.user_id=u.id WHERE c.article_id=?",(article_id,)).fetchall()
-    conn.close()
-    return render_template("detail.html",article=art,comments=comments)
+    if not 1 <= article_id <= 2**63 - 1:
+        abort(404)
+    if request.method == "POST" and "user_id" not in session:
+        flash("登录后才能评论")
+        return redirect(url_for("login"))
+    status = 200
+    with closing(get_db_conn()) as conn:
+        art = conn.execute(
+            "SELECT a.*,u.username FROM article a JOIN user u ON a.user_id=u.id WHERE a.id=?",
+            (article_id,),
+        ).fetchone()
+        if art is None:
+            abort(404)
+        if request.method == "POST":
+            content = request.form.get("content", "").strip()
+            if not 1 <= len(content) <= 2000:
+                flash("评论须为 1–2000 字")
+                status = 400
+            else:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO comment(article_id,user_id,content,create_time) VALUES (?,?,?,datetime('now','localtime'))",
+                        (article_id, session["user_id"], content),
+                    )
+        comments = conn.execute(
+            "SELECT c.*,u.username FROM comment c JOIN user u ON c.user_id=u.id WHERE c.article_id=?",
+            (article_id,),
+        ).fetchall()
+    return render_template("detail.html", article=art, comments=comments), status
+
 
 # ========== 删除文章（仅作者可删） ==========
-@app.route('/article/delete/<int:article_id>', methods=["POST"])
+@app.route("/article/delete/<int:article_id>", methods=["POST"])
 def del_article(article_id):
+    if not 1 <= article_id <= 2**63 - 1:
+        abort(404)
     if "user_id" not in session:
         flash("请登录")
         return redirect(url_for("login"))
-    conn = get_db_conn()
-    art = conn.execute("SELECT * FROM article WHERE id=?",(article_id,)).fetchone()
-    if art and art["user_id"] == session["user_id"]:
-        conn.execute("DELETE FROM article WHERE id=?",(article_id,))
-        conn.commit()
-        flash("删除成功")
-    conn.close()
+    with closing(get_db_conn()) as conn, conn:
+        art = conn.execute("SELECT user_id FROM article WHERE id=?", (article_id,)).fetchone()
+        if art is None:
+            abort(404)
+        if art["user_id"] != session["user_id"]:
+            abort(403)
+        conn.execute("DELETE FROM article WHERE id=? AND user_id=?", (article_id, session["user_id"]))
+    flash("删除成功")
     return redirect(url_for("index"))
 
-if __name__ == '__main__':
-    # 初始化数据库
+
+if __name__ == "__main__":
     init_db()
-    app.run(debug=True, host="127.0.0.1", port=5000)
+    app.run(debug=False, host="127.0.0.1", port=5000)

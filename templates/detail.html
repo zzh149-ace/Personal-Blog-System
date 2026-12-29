@@ -10,6 +10,7 @@
         <p>{{ article.content }}</p>
         {% if session.user_id == article.user_id %}
         <form method="post" action="{{ url_for('del_article', article_id=article.id) }}" class="d-inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button class="btn btn-danger" type="submit">删除文章</button>
         </form>
         {% endif %}
@@ -19,7 +20,8 @@
 <h4>评论区</h4>
 {% if session.user_id %}
 <form method="post" class="mb-4">
-    <textarea name="content" class="form-control mb-2" placeholder="写下评论" required></textarea>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <textarea name="content" class="form-control mb-2" placeholder="写下评论" maxlength="2000" required></textarea>
     <button class="btn btn-secondary">提交评论</button>
 </form>
 {% else %}
