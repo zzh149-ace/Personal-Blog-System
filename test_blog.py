@@ -1,5 +1,8 @@
 """Regression tests for the SQLite write paths; never use the real database."""
 import os
+import re
+from html import unescape
+from urllib.parse import urlencode, urlsplit, parse_qs
 import sqlite3
 import subprocess
 import sys
@@ -265,6 +268,108 @@ class BlogTest(unittest.TestCase):
             "username": "x", "password": "long-password", "csrf_token": token,
         })
         self.assertEqual(response.status_code, 403)
+
+
+    def test_category_create_default_and_validation(self):
+        self.seed_user()
+        self.sign_in()
+        response = self.post("/article/new", {"title":"python", "content":"hello", "category":" 技术 "})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.row("SELECT category FROM article WHERE title='python'")[0], "技术")
+        self.post("/article/new", {"title":"default", "content":"body"})
+        self.assertEqual(self.row("SELECT category FROM article WHERE title='default'")[0], "未分类")
+        self.assertEqual(self.post("/article/new", {"title":"bad", "content":"body", "category":"a"*31}).status_code, 400)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM article")[0], 2)
+
+    def test_edit_preserves_author_timestamp_and_comments(self):
+        uid = self.seed_user()
+        self.sign_in()
+        self.post("/article/new", {"title":"before-edit", "content":"original", "category":"随笔"})
+        aid, created = self.row("SELECT id, create_time FROM article")
+        self.post(f"/article/{aid}", {"content":"existing-comment"})
+        form = self.client.get(f"/article/{aid}/edit")
+        self.assertEqual(form.status_code, 200)
+        self.assertIn("before-edit", form.get_data(as_text=True))
+        self.assertIn("original", form.get_data(as_text=True))
+        self.assertIn("随笔", form.get_data(as_text=True))
+        self.assertIn('name="csrf_token"', form.get_data(as_text=True))
+        self.assertEqual(self.post(f"/article/{aid}/edit", {"title":"after-edit","content":"updated","category":"技术"}).status_code, 302)
+        self.assertEqual(self.row("SELECT title,content,category,user_id,create_time FROM article"),
+                         ("after-edit","updated","技术",uid,created))
+        self.assertEqual(self.row("SELECT COUNT(*) FROM article")[0], 1)
+        self.assertEqual(self.row("SELECT content FROM comment")[0], "existing-comment")
+        details = self.client.get(f"/article/{aid}").get_data(as_text=True)
+        self.assertIn("after-edit", details)
+        self.assertIn("技术", details)
+        self.assertIn("existing-comment", details)
+
+    def test_edit_validation_and_unauthorized_requests(self):
+        uid = self.seed_user()
+        self.sign_in()
+        self.post("/article/new", {"title":"original-post", "content":"body"})
+        aid = self.row("SELECT id FROM article")[0]
+        path = f"/article/{aid}/edit"
+        self.assertEqual(self.client.post(path, data={"title":"x","content":"y"}).status_code, 403)
+        invalid = self.post(path, {"title":"   ","content":"kept text","category":"随笔"})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("kept text", invalid.get_data(as_text=True))
+        self.assertEqual(self.row("SELECT title, user_id FROM article"), ("original-post",uid))
+        self.assertEqual(self.client.get("/article/999999/edit").status_code, 404)
+        self.post("/logout")
+        self.assertEqual(self.client.get(path).status_code, 302)
+        create_user("other_user","test-password")
+        self.sign_in("other_user")
+        self.assertEqual(self.client.get(path).status_code, 403)
+        self.assertEqual(self.post(path, {"title":"hijacked","content":"bad","category":"技术"}).status_code, 403)
+        self.assertEqual(self.row("SELECT title,user_id FROM article"), ("original-post",uid))
+        self.assertNotIn("编辑文章", self.client.get(f"/article/{aid}").get_data(as_text=True))
+
+    def test_combined_search_and_filter_paginate_matching_results(self):
+        uid = self.seed_user()
+        with sqlite3.connect("blog.db") as conn:
+            for i in range(6):
+                conn.execute("INSERT INTO article(title,content,user_id,category,create_time) VALUES (?,?,?,?,CURRENT_TIMESTAMP)",
+                             (f"MATCH-{i}", "python tutorial",uid,"技术"))
+            conn.execute("INSERT INTO article(title,content,user_id,category,create_time) VALUES (?,?,?,?,CURRENT_TIMESTAMP)",
+                         ("WRONG-CATEGORY","python tutorial",uid,"生活"))
+            conn.execute("INSERT INTO article(title,content,user_id,category,create_time) VALUES (?,?,?,?,CURRENT_TIMESTAMP)",
+                         ("WRONG-KEYWORD","other",uid,"技术"))
+        response = self.client.get("/?" + urlencode({"q":"python","category":"技术"}))
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("共 6 篇", html)
+        self.assertNotIn("WRONG-CATEGORY", html)
+        self.assertNotIn("WRONG-KEYWORD", html)
+        self.assertEqual(len(re.findall(r"MATCH-[0-5]", html)), 5)
+        next_url = unescape(re.search(r'href="([^"]+)">下一页',html).group(1))
+        self.assertEqual(parse_qs(urlsplit(next_url).query), {"q":["python"],"category":["技术"],"page":["2"]})
+        html2 = self.client.get(next_url).get_data(as_text=True)
+        self.assertEqual(len(re.findall(r"MATCH-[0-5]",html2)), 1)
+        self.assertIn("第2页", html2)
+        self.assertNotIn("下一页", html2)
+        self.assertIn("未找到符合条件的文章", self.client.get("/?q=not-a-match").get_data(as_text=True))
+
+    def test_search_literal_wildcards_and_legacy_uncategorized(self):
+        uid = self.seed_user()
+        with sqlite3.connect("blog.db") as conn:
+            values = [
+                ("EXACT-RESULT", "100%_done!", uid, None),
+                ("OTHER-RESULT","100XXdone!", uid, ""),
+                ("TITLE-NEEDLE","not in body",uid,"技术"),
+            ]
+            for row in values:
+                conn.execute("INSERT INTO article(title,content,user_id,category,create_time) VALUES (?,?,?,?,CURRENT_TIMESTAMP)",row)
+        html = self.client.get("/?" + urlencode({"q":"100%_done!","category":"未分类"})).get_data(as_text=True)
+        self.assertIn("EXACT-RESULT",html)
+        self.assertNotIn("OTHER-RESULT",html)
+        self.assertIn("TITLE-NEEDLE",self.client.get("/?q=TITLE-NEEDLE").get_data(as_text=True))
+        html = self.client.get("/?" + urlencode({"category":"未分类"})).get_data(as_text=True)
+        self.assertIn("EXACT-RESULT",html)
+        self.assertIn("OTHER-RESULT",html)
+        self.assertNotIn("TITLE-NEEDLE",html)
+        self.assertEqual(self.client.get("/?q="+"x"*101).status_code,400)
+        inject = self.client.get("/?" + urlencode({"q":"x' OR 1=1 --"})).get_data(as_text=True)
+        self.assertIn("未找到符合条件的文章",inject)
 
 
 if __name__ == "__main__":

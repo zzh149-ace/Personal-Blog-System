@@ -1,21 +1,32 @@
 {% extends "base.html" %}
-{% block title %}发布新文章{% endblock %}
+{% block title %}{{ "编辑文章" if article_id else "发布新文章" }}{% endblock %}
 
 {% block content %}
 <div class="row justify-content-center">
     <div class="col-md-8">
-        <h2>发布新文章</h2>
+        <h2>{{ "编辑文章" if article_id else "发布新文章" }}</h2>
         <form method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="mb-3">
-                <label class="form-label">标题</label>
-                <input type="text" name="title" class="form-control" maxlength="120" required>
+                <label for="title" class="form-label">标题</label>
+                <input id="title" type="text" name="title" class="form-control" maxlength="120" value="{{ values.title }}" required>
             </div>
             <div class="mb-3">
-                <label class="form-label">内容</label>
-                <textarea name="content" rows="8" class="form-control" maxlength="20000" required></textarea>
+                <label for="article-category" class="form-label">分类</label>
+                <input id="article-category" name="category" list="category-options" class="form-control" maxlength="30" value="{{ values.category }}" placeholder="选择或输入新分类">
+                <datalist id="category-options">
+                    {% for item in categories %}
+                    <option value="{{ item }}"></option>
+                    {% endfor %}
+                </datalist>
+                <div class="form-text">可输入自定义分类，未填写时归为“未分类”。</div>
             </div>
-            <button class="btn btn-primary" type="submit">提交发布</button>
+            <div class="mb-3">
+                <label for="content" class="form-label">内容</label>
+                <textarea id="content" name="content" rows="8" class="form-control" maxlength="20000" required>{{ values.content }}</textarea>
+            </div>
+            <button class="btn btn-primary" type="submit">{{ "保存修改" if article_id else "提交发布" }}</button>
+            <a href="{{ url_for('article_detail', article_id=article_id) if article_id else url_for('index') }}" class="btn btn-outline-secondary">取消</a>
         </form>
     </div>
 </div>

@@ -83,21 +83,59 @@ def consume_login_attempt(client_address):
     return 0
 
 
-# ========== 路由：首页 / 文章列表 ==========
+# 兼容旧数据库中 NULL 或空白分类，展示为“未分类”。
+CATEGORY_SQL = "COALESCE(NULLIF(TRIM(a.category), ''), '未分类')"
+
+
+def category_options(conn):
+    rows = conn.execute(
+        f"SELECT DISTINCT {CATEGORY_SQL} AS category FROM article a ORDER BY category"
+    ).fetchall()
+    return sorted({"未分类", *(row["category"] for row in rows)})
+
+
+def literal_like(value):
+    """将 LIKE 通配符当作普通字符搜索，并使用参数绑定。"""
+    escaped = value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return f"%{escaped}%"
+
+
+# ========== 路由：首页 / 文章列表、组合搜索 ==========
 @app.route("/")
 def index():
+    q = request.args.get("q", "").strip()
+    category = request.args.get("category", "").strip()
+    if len(q) > 100 or len(category) > 120 or (q and not q.isprintable()) or (category and not category.isprintable()):
+        abort(400, description="搜索关键词最多 100 字，分类筛选参数最多 120 字。")
+
+    # 条件片段固定为程序内常量；用户输入全部通过占位符绑定。
+    clauses = []
+    params = []
+    if q:
+        pattern = literal_like(q)
+        clauses.append("(a.title LIKE ? ESCAPE '!' OR a.content LIKE ? ESCAPE '!')")
+        params.extend([pattern, pattern])
+    if category:
+        clauses.append(f"{CATEGORY_SQL} = ?")
+        params.append(category)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    source = " FROM article a JOIN user u ON a.user_id=u.id"
     page_size = 5
     with closing(get_db_conn()) as conn:
-        total = conn.execute("SELECT COUNT(*) FROM article").fetchone()[0]
+        total = conn.execute("SELECT COUNT(*)" + source + where, params).fetchone()[0]
         last_page = max(1, (total + page_size - 1) // page_size)
         page = max(1, min(request.args.get("page", 1, type=int), last_page))
         offset = (page - 1) * page_size
         articles = conn.execute(
-            "SELECT a.*, u.username FROM article a JOIN user u ON a.user_id=u.id "
-            "ORDER BY a.create_time DESC, a.id DESC LIMIT ? OFFSET ?",
-            (page_size, offset),
+            f"SELECT a.*, u.username, {CATEGORY_SQL} AS display_category" + source + where
+            + " ORDER BY a.create_time DESC, a.id DESC LIMIT ? OFFSET ?",
+            [*params, page_size, offset],
         ).fetchall()
-    return render_template("index.html", articles=articles, page=page, total=total, page_size=page_size)
+        categories = category_options(conn)
+    return render_template(
+        "index.html", articles=articles, page=page, total=total, page_size=page_size,
+        q=q, category=category, categories=categories,
+    )
 
 
 # ========== 用户注册 ==========
@@ -176,6 +214,29 @@ def logout():
     return redirect(url_for("index"))
 
 
+def article_values():
+    return {
+        "title": request.form.get("title", "").strip(),
+        "content": request.form.get("content", "").strip(),
+        "category": request.form.get("category", "").strip() or "未分类",
+    }
+
+
+def article_validation(values):
+    if not 1 <= len(values["title"]) <= 120 or not 1 <= len(values["content"]) <= 20000:
+        return "标题须为 1–120 字，正文须为 1–20000 字"
+    if not 1 <= len(values["category"]) <= 30 or not values["category"].isprintable():
+        return "分类须为 1–30 个可见字符"
+    return None
+
+
+def article_form(values, article_id=None, status=200):
+    with closing(get_db_conn()) as conn:
+        categories = category_options(conn)
+    options = sorted(set(categories) | {"技术", "学习", "生活", "随笔"})
+    return render_template("new_article.html", values=values, article_id=article_id, categories=options), status
+
+
 # ========== 发布文章 ==========
 @app.route("/article/new", methods=["GET", "POST"])
 def new_article():
@@ -183,19 +244,55 @@ def new_article():
         flash("请先登录")
         return redirect(url_for("login"))
     if request.method == "POST":
-        title = request.form.get("title", "").strip()
-        content = request.form.get("content", "").strip()
-        if not 1 <= len(title) <= 120 or not 1 <= len(content) <= 20000:
-            flash("标题须为 1–120 字，正文须为 1–20000 字")
-            return render_template("new_article.html"), 400
+        values = article_values()
+        error = article_validation(values)
+        if error:
+            flash(error)
+            return article_form(values, status=400)
         with closing(get_db_conn()) as conn, conn:
             conn.execute(
-                "INSERT INTO article(title,content,user_id,create_time) VALUES (?,?,?,datetime('now','localtime'))",
-                (title, content, session["user_id"]),
+                "INSERT INTO article(title,content,category,user_id,create_time) VALUES (?,?,?,?,datetime('now','localtime'))",
+                (values["title"], values["content"], values["category"], session["user_id"]),
             )
         flash("文章发布成功")
         return redirect(url_for("index"))
-    return render_template("new_article.html")
+    return article_form({"title": "", "content": "", "category": "未分类"})
+
+
+# ========== 编辑文章（仅作者可编辑） ==========
+@app.route("/article/<int:article_id>/edit", methods=["GET", "POST"])
+def edit_article(article_id):
+    if not 1 <= article_id <= 2**63 - 1:
+        abort(404)
+    if "user_id" not in session:
+        flash("请先登录")
+        return redirect(url_for("login"))
+    with closing(get_db_conn()) as conn:
+        article = conn.execute(
+            f"SELECT a.title,a.content,a.user_id,{CATEGORY_SQL} AS category FROM article a WHERE a.id=?",
+            (article_id,),
+        ).fetchone()
+        if article is None:
+            abort(404)
+        if article["user_id"] != session["user_id"]:
+            abort(403)
+        values = {key: article[key] for key in ("title", "content", "category")}
+        if request.method == "POST":
+            values = article_values()
+            error = article_validation(values)
+            if error:
+                flash(error)
+                return article_form(values, article_id, 400)
+            with conn:
+                result = conn.execute(
+                    "UPDATE article SET title=?,content=?,category=? WHERE id=? AND user_id=?",
+                    (values["title"], values["content"], values["category"], article_id, session["user_id"]),
+                )
+                if result.rowcount != 1:
+                    abort(404)
+            flash("文章修改成功")
+            return redirect(url_for("article_detail", article_id=article_id))
+    return article_form(values, article_id)
 
 
 # ========== 文章详情 + 评论 ==========
@@ -209,7 +306,7 @@ def article_detail(article_id):
     status = 200
     with closing(get_db_conn()) as conn:
         art = conn.execute(
-            "SELECT a.*,u.username FROM article a JOIN user u ON a.user_id=u.id WHERE a.id=?",
+            f"SELECT a.*,u.username,{CATEGORY_SQL} AS display_category FROM article a JOIN user u ON a.user_id=u.id WHERE a.id=?",
             (article_id,),
         ).fetchone()
         if art is None:

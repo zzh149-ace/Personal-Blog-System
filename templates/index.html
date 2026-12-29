@@ -3,27 +3,54 @@
 
 {% block content %}
 <h2>全部文章</h2>
+<form method="get" action="{{ url_for('index') }}" class="row g-2 mb-3 align-items-end">
+    <div class="col-md-6">
+        <label for="search" class="form-label">关键词（标题或正文）</label>
+        <input id="search" name="q" type="search" maxlength="100" class="form-control" value="{{ q }}" placeholder="搜索文章">
+    </div>
+    <div class="col-md-3">
+        <label for="category-filter" class="form-label">分类</label>
+        <select id="category-filter" name="category" class="form-select">
+            <option value="">全部分类</option>
+            {% if category and category not in categories %}
+            <option value="{{ category }}" selected>{{ category }}</option>
+            {% endif %}
+            {% for item in categories %}
+            <option value="{{ item }}"{% if item == category %} selected{% endif %}>{{ item }}</option>
+            {% endfor %}
+        </select>
+    </div>
+    <div class="col-md-3 d-flex gap-2">
+        <button type="submit" class="btn btn-primary">搜索</button>
+        <a href="{{ url_for('index') }}" class="btn btn-outline-secondary">重置</a>
+    </div>
+</form>
+<p class="text-muted">共 {{ total }} 篇文章</p>
 {% for art in articles %}
 <div class="card mb-3">
     <div class="card-body">
         <h4 class="card-title">
             <a href="{{ url_for('article_detail', article_id=art.id) }}">{{ art.title }}</a>
         </h4>
-        <p class="card-text">作者：{{ art.username }}</p>
-        <p>{{ art.content[:100] }}...</p>
+        <p class="card-text">
+            作者：{{ art.username }}
+            <a href="{{ url_for('index', category=art.display_category) }}" class="badge text-bg-secondary text-decoration-none">{{ art.display_category }}</a>
+        </p>
+        <p>{{ art.content[:100] }}{% if art.content|length > 100 %}…{% endif %}</p>
     </div>
 </div>
+{% else %}
+<div class="alert alert-light border">未找到符合条件的文章</div>
 {% endfor %}
 
-{# 分页 #}
-<nav>
+<nav aria-label="文章分页">
     <ul class="pagination">
         {% if page > 1 %}
-        <li class="page-item"><a class="page-link" href="{{ url_for('index', page=page-1) }}">上一页</a></li>
+        <li class="page-item"><a class="page-link" href="{{ url_for('index', q=q, category=category, page=page-1) }}">上一页</a></li>
         {% endif %}
         <li class="page-item"><span class="page-link">第{{page}}页</span></li>
         {% if page * page_size < total %}
-        <li class="page-item"><a class="page-link" href="{{ url_for('index', page=page+1) }}">下一页</a></li>
+        <li class="page-item"><a class="page-link" href="{{ url_for('index', q=q, category=category, page=page+1) }}">下一页</a></li>
         {% endif %}
     </ul>
 </nav>
