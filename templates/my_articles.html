@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}我的文章{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+    <div><h2 class="mb-1">我的文章</h2><p class="text-muted mb-0">管理已发布文章，继续编辑仅自己可见的草稿。</p></div>
+    <a href="{{ url_for('new_article') }}" class="btn btn-primary">写新文章</a>
+</div>
+<nav class="nav nav-pills gap-2 mb-3" aria-label="文章状态">
+    {% for item, label in [('all','全部'), ('published','已发布'), ('draft','草稿')] %}
+    <a class="nav-link{% if state == item %} active{% endif %}" href="{{ url_for('my_articles', status=item) }}"{% if state == item %} aria-current="page"{% endif %}>{{ label }} {{ counts[item] }}</a>
+    {% endfor %}
+</nav>
+{% for art in articles %}
+<div class="card mb-3"><div class="card-body">
+    <div class="d-flex gap-2 align-items-center mb-2 flex-wrap">
+        <span class="badge {% if art.status == 'draft' %}text-bg-warning{% else %}text-bg-success{% endif %}">{{ '草稿' if art.status == 'draft' else '已发布' }}</span>
+        <h5 class="mb-0">
+            {% if art.status == 'draft' %}
+            <a href="{{ url_for('edit_article', article_id=art.id) }}">{{ art.title or '未命名草稿' }}</a>
+            {% else %}
+            <a href="{{ url_for('article_detail', article_id=art.id) }}">{{ art.title }}</a>
+            {% endif %}
+        </h5>
+    </div>
+    <p class="text-muted small">{{ art.display_category }} · {{ art.create_time }}</p>
+    <p>{{ art.content[:100] }}{% if art.content|length > 100 %}…{% endif %}</p>
+    <a href="{{ url_for('edit_article', article_id=art.id) }}" class="btn btn-sm btn-outline-primary">{{ '继续编辑' if art.status == 'draft' else '编辑文章' }}</a>
+    <form class="d-inline" method="post" action="{{ url_for('del_article', article_id=art.id) }}" onsubmit="return confirm('确定删除这篇文章？此操作不可撤销。')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-sm btn-outline-danger" type="submit">删除</button>
+    </form>
+</div></div>
+{% else %}
+<div class="alert alert-light border">此列表暂无文章。</div>
+{% endfor %}
+<nav aria-label="文章分页"><ul class="pagination">
+    {% if page > 1 %}<li class="page-item"><a class="page-link" href="{{ url_for('my_articles', status=state, page=page-1) }}">上一页</a></li>{% endif %}
+    <li class="page-item"><span class="page-link">第{{ page }}页</span></li>
+    {% if page * page_size < total %}<li class="page-item"><a class="page-link" href="{{ url_for('my_articles', status=state, page=page+1) }}">下一页</a></li>{% endif %}
+</ul></nav>
+{% endblock %}

@@ -33,7 +33,7 @@
             <a href="{{ url_for('article_detail', article_id=art.id) }}">{{ art.title }}</a>
         </h4>
         <p class="card-text">
-            作者：{{ art.username }}
+            作者：<a href="{{ url_for('user_profile', user_id=art.user_id) }}">{{ art.username }}</a>
             <a href="{{ url_for('index', category=art.display_category) }}" class="badge text-bg-secondary text-decoration-none">{{ art.display_category }}</a>
         </p>
         <p>{{ art.content[:100] }}{% if art.content|length > 100 %}…{% endif %}</p>

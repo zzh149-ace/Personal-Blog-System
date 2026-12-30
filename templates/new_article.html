@@ -1,10 +1,11 @@
 {% extends "base.html" %}
-{% block title %}{{ "编辑文章" if article_id else "发布新文章" }}{% endblock %}
+{% block title %}{{ "编辑草稿" if state == "draft" else ("编辑文章" if article_id else "发布新文章") }}{% endblock %}
 
 {% block content %}
 <div class="row justify-content-center">
     <div class="col-md-8">
-        <h2>{{ "编辑文章" if article_id else "发布新文章" }}</h2>
+        <h2>{{ "编辑草稿" if state == "draft" else ("编辑文章" if article_id else "发布新文章") }}</h2>
+        {% if state == "draft" %}<p class="text-muted">仅你自己可以看到此草稿。发布后才会在公开主页显示。</p>{% endif %}
         <form method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="mb-3">
@@ -25,8 +26,11 @@
                 <label for="content" class="form-label">内容</label>
                 <textarea id="content" name="content" rows="8" class="form-control" maxlength="20000" required>{{ values.content }}</textarea>
             </div>
-            <button class="btn btn-primary" type="submit">{{ "保存修改" if article_id else "提交发布" }}</button>
-            <a href="{{ url_for('article_detail', article_id=article_id) if article_id else url_for('index') }}" class="btn btn-outline-secondary">取消</a>
+            {% if state in ("draft", "new") %}
+            <button class="btn btn-outline-primary" type="submit" name="action" value="draft" formnovalidate>保存草稿</button>
+            {% endif %}
+            <button class="btn btn-primary" type="submit" name="action" value="publish">{{ "保存修改" if state == "published" else "提交发布" }}</button>
+            <a href="{{ url_for('article_detail', article_id=article_id) if state == 'published' else url_for('my_articles') }}" class="btn btn-outline-secondary">取消</a>
         </form>
     </div>
 </div>

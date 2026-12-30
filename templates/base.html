@@ -12,7 +12,8 @@
         <div class="collapse navbar-collapse">
             <div class="navbar-nav ms-auto">
                 {% if session.user_id %}
-                    <span class="nav-link text-light">欢迎，{{ session.username }}</span>
+                    <a class="nav-link text-light" href="{{ url_for('user_profile', user_id=session.user_id) }}">欢迎，{{ session.username }}</a>
+                    <a class="nav-link" href="{{ url_for('my_articles') }}">我的文章</a>
                     <a class="nav-link" href="{{ url_for('new_article') }}">发布文章</a>
                     <form method="post" action="{{ url_for('logout') }}" class="d-inline">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

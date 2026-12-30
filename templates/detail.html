@@ -5,7 +5,7 @@
 <div class="card mb-4">
     <div class="card-body">
         <h2>{{ article.title }}</h2>
-        <p>作者：{{ article.username }} <a href="{{ url_for('index', category=article.display_category) }}" class="badge text-bg-secondary text-decoration-none">{{ article.display_category }}</a></p>
+        <p>作者：<a href="{{ url_for('user_profile', user_id=article.user_id) }}">{{ article.username }}</a> <a href="{{ url_for('index', category=article.display_category) }}" class="badge text-bg-secondary text-decoration-none">{{ article.display_category }}</a></p>
         <hr>
         <p>{{ article.content }}</p>
         {% if session.user_id == article.user_id %}

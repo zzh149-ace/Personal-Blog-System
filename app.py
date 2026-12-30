@@ -89,7 +89,7 @@ CATEGORY_SQL = "COALESCE(NULLIF(TRIM(a.category), ''), '未分类')"
 
 def category_options(conn):
     rows = conn.execute(
-        f"SELECT DISTINCT {CATEGORY_SQL} AS category FROM article a ORDER BY category"
+        f"SELECT DISTINCT {CATEGORY_SQL} AS category FROM article a WHERE a.status='published' ORDER BY category"
     ).fetchall()
     return sorted({"未分类", *(row["category"] for row in rows)})
 
@@ -109,7 +109,7 @@ def index():
         abort(400, description="搜索关键词最多 100 字，分类筛选参数最多 120 字。")
 
     # 条件片段固定为程序内常量；用户输入全部通过占位符绑定。
-    clauses = []
+    clauses = ["a.status = 'published'"]
     params = []
     if q:
         pattern = literal_like(q)
@@ -136,6 +136,58 @@ def index():
         "index.html", articles=articles, page=page, total=total, page_size=page_size,
         q=q, category=category, categories=categories,
     )
+
+
+# ========== 公开个人主页（仅已发布文章） ==========
+@app.route("/user/<int:user_id>")
+def user_profile(user_id):
+    if not 1 <= user_id <= 2**63 - 1:
+        abort(404)
+    page_size = 5
+    with closing(get_db_conn()) as conn:
+        user = conn.execute("SELECT id,username FROM user WHERE id=?", (user_id,)).fetchone()
+        if user is None:
+            abort(404)
+        total = conn.execute("SELECT COUNT(*) FROM article WHERE user_id=? AND status='published'", (user_id,)).fetchone()[0]
+        page = max(1, min(request.args.get("page", 1, type=int), max(1, (total+page_size-1)//page_size)))
+        articles = conn.execute(
+            f"SELECT a.id,a.title,a.content,a.create_time,{CATEGORY_SQL} AS display_category FROM article a "
+            "WHERE a.user_id=? AND a.status='published' ORDER BY a.create_time DESC,a.id DESC LIMIT ? OFFSET ?",
+            (user_id, page_size, (page-1)*page_size),
+        ).fetchall()
+    return render_template("profile.html", user=user, articles=articles, total=total, page=page, page_size=page_size)
+
+
+# ========== 私人创作中心 ==========
+@app.route("/my/articles")
+def my_articles():
+    if "user_id" not in session:
+        flash("请先登录")
+        return redirect(url_for("login"))
+    state = request.args.get("status", "all")
+    if state not in {"all", "published", "draft"}:
+        abort(400, description="无效的文章状态")
+    user_id = session["user_id"]
+    page_size = 5
+    with closing(get_db_conn()) as conn:
+        counts = {"published": 0, "draft": 0}
+        for row in conn.execute("SELECT status,COUNT(*) AS n FROM article WHERE user_id=? GROUP BY status", (user_id,)):
+            counts[row["status"]] = row["n"]
+        counts["all"] = counts["published"] + counts["draft"]
+        total = counts[state]
+        page = max(1, min(request.args.get("page", 1, type=int), max(1, (total+page_size-1)//page_size)))
+        where = "a.user_id=?"
+        params = [user_id]
+        if state != "all":
+            where += " AND a.status=?"
+            params.append(state)
+        articles = conn.execute(
+            f"SELECT a.id,a.title,a.content,a.status,a.create_time,{CATEGORY_SQL} AS display_category FROM article a "
+            "WHERE " + where + " ORDER BY a.create_time DESC,a.id DESC LIMIT ? OFFSET ?",
+            [*params, page_size, (page-1)*page_size],
+        ).fetchall()
+    return render_template("my_articles.html", articles=articles, counts=counts, state=state,
+                           total=total, page=page, page_size=page_size)
 
 
 # ========== 用户注册 ==========
@@ -222,44 +274,52 @@ def article_values():
     }
 
 
-def article_validation(values):
-    if not 1 <= len(values["title"]) <= 120 or not 1 <= len(values["content"]) <= 20000:
-        return "标题须为 1–120 字，正文须为 1–20000 字"
+def article_validation(values, draft=False):
+    minimum = 0 if draft else 1
+    if not minimum <= len(values["title"]) <= 120 or not minimum <= len(values["content"]) <= 20000:
+        return "草稿标题最多 120 字，正文最多 20000 字" if draft else "标题须为 1–120 字，正文须为 1–20000 字"
     if not 1 <= len(values["category"]) <= 30 or not values["category"].isprintable():
         return "分类须为 1–30 个可见字符"
     return None
 
 
-def article_form(values, article_id=None, status=200):
+def article_form(values, article_id=None, status=200, state="new"):
     with closing(get_db_conn()) as conn:
         categories = category_options(conn)
     options = sorted(set(categories) | {"技术", "学习", "生活", "随笔"})
-    return render_template("new_article.html", values=values, article_id=article_id, categories=options), status
+    return render_template("new_article.html", values=values, article_id=article_id, categories=options, state=state), status
 
 
-# ========== 发布文章 ==========
+# ========== 发布文章或保存草稿 ==========
 @app.route("/article/new", methods=["GET", "POST"])
 def new_article():
     if "user_id" not in session:
         flash("请先登录")
         return redirect(url_for("login"))
     if request.method == "POST":
+        action = request.form.get("action", "publish")
+        if action not in {"publish", "draft"}:
+            abort(400)
+        draft = action == "draft"
         values = article_values()
-        error = article_validation(values)
+        error = article_validation(values, draft=draft)
         if error:
             flash(error)
             return article_form(values, status=400)
         with closing(get_db_conn()) as conn, conn:
             conn.execute(
-                "INSERT INTO article(title,content,category,user_id,create_time) VALUES (?,?,?,?,datetime('now','localtime'))",
-                (values["title"], values["content"], values["category"], session["user_id"]),
+                "INSERT INTO article(title,content,category,user_id,status,create_time) VALUES (?,?,?,?,?,datetime('now','localtime'))",
+                (values["title"], values["content"], values["category"], session["user_id"], "draft" if draft else "published"),
             )
+        if draft:
+            flash("草稿已保存")
+            return redirect(url_for("my_articles", status="draft"))
         flash("文章发布成功")
         return redirect(url_for("index"))
     return article_form({"title": "", "content": "", "category": "未分类"})
 
 
-# ========== 编辑文章（仅作者可编辑） ==========
+# ========== 编辑文章 / 草稿（仅作者可编辑） ==========
 @app.route("/article/<int:article_id>/edit", methods=["GET", "POST"])
 def edit_article(article_id):
     if not 1 <= article_id <= 2**63 - 1:
@@ -269,30 +329,42 @@ def edit_article(article_id):
         return redirect(url_for("login"))
     with closing(get_db_conn()) as conn:
         article = conn.execute(
-            f"SELECT a.title,a.content,a.user_id,{CATEGORY_SQL} AS category FROM article a WHERE a.id=?",
+            f"SELECT a.title,a.content,a.user_id,a.status,{CATEGORY_SQL} AS category FROM article a WHERE a.id=?",
             (article_id,),
         ).fetchone()
         if article is None:
             abort(404)
+        state = article["status"]
         if article["user_id"] != session["user_id"]:
-            abort(403)
+            abort(404 if state == "draft" else 403)
         values = {key: article[key] for key in ("title", "content", "category")}
         if request.method == "POST":
+            action = request.form.get("action", "draft" if state == "draft" else "publish")
+            if action not in {"publish", "draft"} or (state == "published" and action == "draft"):
+                abort(400, description="已发布文章不能转成草稿")
+            draft = action == "draft"
             values = article_values()
-            error = article_validation(values)
+            error = article_validation(values, draft=draft)
             if error:
                 flash(error)
-                return article_form(values, article_id, 400)
+                return article_form(values, article_id, 400, state=state)
+            new_state = "draft" if draft else "published"
             with conn:
                 result = conn.execute(
-                    "UPDATE article SET title=?,content=?,category=? WHERE id=? AND user_id=?",
-                    (values["title"], values["content"], values["category"], article_id, session["user_id"]),
+                    "UPDATE article SET title=?,content=?,category=?,status=?,create_time="
+                    "CASE WHEN status='draft' AND ?='published' THEN datetime('now','localtime') ELSE create_time END "
+                    "WHERE id=? AND user_id=? AND status=?",
+                    (values["title"], values["content"], values["category"], new_state, new_state,
+                     article_id, session["user_id"], state),
                 )
                 if result.rowcount != 1:
-                    abort(404)
-            flash("文章修改成功")
+                    abort(409, description="文章已发生变化，请刷新页面重试")
+            if draft:
+                flash("草稿已保存")
+                return redirect(url_for("my_articles", status="draft"))
+            flash("文章发布成功" if state == "draft" else "文章修改成功")
             return redirect(url_for("article_detail", article_id=article_id))
-    return article_form(values, article_id)
+    return article_form(values, article_id, state=state)
 
 
 # ========== 文章详情 + 评论 ==========
@@ -306,7 +378,7 @@ def article_detail(article_id):
     status = 200
     with closing(get_db_conn()) as conn:
         art = conn.execute(
-            f"SELECT a.*,u.username,{CATEGORY_SQL} AS display_category FROM article a JOIN user u ON a.user_id=u.id WHERE a.id=?",
+            f"SELECT a.*,u.username,{CATEGORY_SQL} AS display_category FROM article a JOIN user u ON a.user_id=u.id WHERE a.id=? AND a.status='published'",
             (article_id,),
         ).fetchone()
         if art is None:
@@ -338,13 +410,15 @@ def del_article(article_id):
         flash("请登录")
         return redirect(url_for("login"))
     with closing(get_db_conn()) as conn, conn:
-        art = conn.execute("SELECT user_id FROM article WHERE id=?", (article_id,)).fetchone()
+        art = conn.execute("SELECT user_id,status FROM article WHERE id=?", (article_id,)).fetchone()
         if art is None:
             abort(404)
         if art["user_id"] != session["user_id"]:
-            abort(403)
+            abort(404 if art["status"] == "draft" else 403)
         conn.execute("DELETE FROM article WHERE id=? AND user_id=?", (article_id, session["user_id"]))
     flash("删除成功")
+    if art["status"] == "draft":
+        return redirect(url_for("my_articles", status="draft"))
     return redirect(url_for("index"))
 
 

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ user.username }} 的主页{% endblock %}
+{% block content %}
+<div class="card border-0 bg-light mb-4">
+    <div class="card-body">
+        <h2>{{ user.username }} 的主页</h2>
+        <p class="text-muted mb-0">共 {{ total }} 篇已发布文章</p>
+        {% if session.user_id == user.id %}
+        <a href="{{ url_for('my_articles') }}" class="btn btn-primary mt-3">管理我的文章</a>
+        {% endif %}
+    </div>
+</div>
+{% for art in articles %}
+<div class="card mb-3"><div class="card-body">
+    <h4><a href="{{ url_for('article_detail', article_id=art.id) }}">{{ art.title }}</a></h4>
+    <p class="text-muted"><a href="{{ url_for('index', category=art.display_category) }}">{{ art.display_category }}</a> · {{ art.create_time }}</p>
+    <p>{{ art.content[:100] }}{% if art.content|length > 100 %}…{% endif %}</p>
+</div></div>
+{% else %}
+<p class="text-muted">暂无已发布文章。</p>
+{% endfor %}
+<nav aria-label="文章分页"><ul class="pagination">
+    {% if page > 1 %}<li class="page-item"><a class="page-link" href="{{ url_for('user_profile', user_id=user.id, page=page-1) }}">上一页</a></li>{% endif %}
+    <li class="page-item"><span class="page-link">第{{ page }}页</span></li>
+    {% if page * page_size < total %}<li class="page-item"><a class="page-link" href="{{ url_for('user_profile', user_id=user.id, page=page+1) }}">下一页</a></li>{% endif %}
+</ul></nav>
+{% endblock %}
